@@ -158,37 +158,56 @@ _connectRawTcpClient(int port) async {
 /// [WebSocket.connect] call never exposes it, and a graceful
 /// [WebSocket.close] only ever sends a Close frame, never the true
 /// TCP-level severance an abrupt-disconnect test needs.
-Future<({TwoPartyRpcConnection connection, Socket socket, WebSocket ws})>
+///
+/// The returned [HttpClient] is the caller's to close (e.g. via
+/// `addTearDown`) -- it can't be closed here, since closing it before the
+/// handshake completes would tear down the very socket this helper just
+/// detached from it. On any failure partway through the handshake, this
+/// closes the client itself before rethrowing, so a caller never has to
+/// clean up after a failed attempt.
+Future<
+  ({TwoPartyRpcConnection connection, Socket socket, WebSocket ws, HttpClient httpClient})
+>
 _connectAbruptWebSocketClient(int port) async {
   final httpClient = HttpClient();
-  final nonce = base64Encode(
-    List<int>.generate(16, (_) => Random().nextInt(256)),
-  );
-  final request = await httpClient.openUrl(
-    'GET',
-    Uri.parse('http://127.0.0.1:$port/'),
-  );
-  request.headers
-    ..set(HttpHeaders.connectionHeader, 'Upgrade')
-    ..set(HttpHeaders.upgradeHeader, 'websocket')
-    ..set('Sec-WebSocket-Key', nonce)
-    ..set('Sec-WebSocket-Version', '13');
-  final response = await request.close();
-  if (response.statusCode != HttpStatus.switchingProtocols) {
-    throw StateError(
-      'expected a WebSocket upgrade, got ${response.statusCode}',
+  try {
+    final nonce = base64Encode(
+      List<int>.generate(16, (_) => Random().nextInt(256)),
     );
+    final request = await httpClient.openUrl(
+      'GET',
+      Uri.parse('http://127.0.0.1:$port/'),
+    );
+    request.headers
+      ..set(HttpHeaders.connectionHeader, 'Upgrade')
+      ..set(HttpHeaders.upgradeHeader, 'websocket')
+      ..set('Sec-WebSocket-Key', nonce)
+      ..set('Sec-WebSocket-Version', '13');
+    final response = await request.close();
+    if (response.statusCode != HttpStatus.switchingProtocols) {
+      throw StateError(
+        'expected a WebSocket upgrade, got ${response.statusCode}',
+      );
+    }
+    final socket = await response.detachSocket();
+    final ws = WebSocket.fromUpgradedSocket(socket, serverSide: false);
+    final connection = TwoPartyRpcConnection.client(
+      incoming: ws.map(
+        (d) => d is Uint8List ? d : Uint8List.fromList(d as List<int>),
+      ),
+      outgoing: _RawWebSocketSink(ws),
+      preFramed: true,
+    );
+    return (
+      connection: connection,
+      socket: socket,
+      ws: ws,
+      httpClient: httpClient,
+    );
+  } catch (_) {
+    httpClient.close(force: true);
+    rethrow;
   }
-  final socket = await response.detachSocket();
-  final ws = WebSocket.fromUpgradedSocket(socket, serverSide: false);
-  final connection = TwoPartyRpcConnection.client(
-    incoming: ws.map(
-      (d) => d is Uint8List ? d : Uint8List.fromList(d as List<int>),
-    ),
-    outgoing: _RawWebSocketSink(ws),
-    preFramed: true,
-  );
-  return (connection: connection, socket: socket, ws: ws);
 }
 
 /// Retries [attempt] with a short backoff until it succeeds or [timeout]
@@ -373,9 +392,10 @@ void main() {
             maxConnections: 1,
           );
 
-          final (:connection, :socket, :ws) =
+          final (:connection, :socket, :ws, :httpClient) =
               await _connectAbruptWebSocketClient(server.port);
           addTearDown(() => ws.close());
+          addTearDown(() => httpClient.close(force: true));
 
           final callFuture = connection
               .bootstrap(_RawCapabilityFactory())
