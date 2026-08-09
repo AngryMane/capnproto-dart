@@ -168,6 +168,12 @@ class _CapResultBuilder extends StructBuilder {
 class _GatedCapability extends Capability {
   final Completer<void> started = Completer<void>();
   final Completer<void> release = Completer<void>();
+  // Completes once this dispatch has actually settled (i.e. dispatch()'s
+  // own Future has resolved) after `release` -- lets a test that completes
+  // `release` well after teardown prove the *coordinator's* own
+  // continuation over that late-resolving Future runs cleanly too, not
+  // just that this method returned without throwing.
+  final Completer<void> finished = Completer<void>();
   DispatchCancellationContext? lastContext;
 
   @override
@@ -181,6 +187,7 @@ class _GatedCapability extends Capability {
     lastContext = context ?? DispatchCancellationContext.neverCanceled;
     if (!started.isCompleted) started.complete();
     await release.future;
+    if (!finished.isCompleted) finished.complete();
     return DispatchResult(payload: RpcPayload.fromBytes(_emptyParams));
   }
 
@@ -761,63 +768,88 @@ void main() {
       test(
         'an abrupt TCP disconnect while a tail-forwarded call is unresolved '
         'fails the original caller, cancels the forwarded dispatch, and '
-        "clears the client's own answer/cancellation tables",
+        "clears the client's own answer/cancellation tables -- including "
+        'once the forwarded dispatch actually finishes late',
         () async {
           final bootstrap = _TailForwardCapability();
-          final server = await RpcSystem.serve(
-            Uri.parse('tcp://127.0.0.1:0'),
-            bootstrap,
-          );
-          addTearDown(server.close);
+          final unhandledErrors = <Object>[];
 
-          final (:connection, :socket) = await _connectRawTcpClient(
-            server.port,
-          );
-          // Hosted on the CLIENT and passed as a call argument -- the
-          // server's bootstrap tail-calls back into it, making the client
-          // itself the one genuinely answering an incoming call.
-          final target = _GatedCapability();
+          await runZonedGuarded(() async {
+            final server = await RpcSystem.serve(
+              Uri.parse('tcp://127.0.0.1:0'),
+              bootstrap,
+            );
+            addTearDown(server.close);
 
-          final callFuture = connection
-              .bootstrap(_RawCapabilityFactory())
-              .dispatch(
-                0,
-                0,
-                RpcPayload.fromBytes(_emptyParams),
-                paramsCapabilities: [target],
-              );
-          callFuture.ignore();
+            final (:connection, :socket) = await _connectRawTcpClient(
+              server.port,
+            );
+            // Hosted on the CLIENT and passed as a call argument -- the
+            // server's bootstrap tail-calls back into it, making the
+            // client itself the one genuinely answering an incoming call.
+            final target = _GatedCapability();
 
-          await target.started.future.timeout(const Duration(seconds: 2));
-          expect(connection.debugAnswerCount, equals(1));
-          expect(connection.debugCancellationCount, equals(1));
+            final callFuture = connection
+                .bootstrap(_RawCapabilityFactory())
+                .dispatch(
+                  0,
+                  0,
+                  RpcPayload.fromBytes(_emptyParams),
+                  paramsCapabilities: [target],
+                );
+            callFuture.ignore();
 
-          socket.destroy();
+            await target.started.future.timeout(const Duration(seconds: 2));
+            expect(connection.debugAnswerCount, equals(1));
+            expect(connection.debugCancellationCount, equals(1));
 
-          await expectLater(
-            callFuture,
-            throwsA(
-              isA<RpcException>().having(
-                (error) => error.kind,
-                'kind',
-                ErrorKind.disconnected,
+            socket.destroy();
+
+            await expectLater(
+              callFuture,
+              throwsA(
+                isA<RpcException>().having(
+                  (error) => error.kind,
+                  'kind',
+                  ErrorKind.disconnected,
+                ),
               ),
-            ),
-          );
-          await target.lastContext!.canceled.timeout(
-            const Duration(seconds: 5),
-          );
-          expect(target.lastContext!.isCanceled, isTrue);
+            );
+            await target.lastContext!.canceled.timeout(
+              const Duration(seconds: 5),
+            );
+            expect(target.lastContext!.isCanceled, isTrue);
 
-          await connection.done.catchError((_) {});
-          expect(connection.debugAnswerCount, equals(0));
-          expect(connection.debugCancellationCount, equals(0));
+            await connection.done.catchError((_) {});
+            expect(connection.debugAnswerCount, equals(0));
+            expect(connection.debugCancellationCount, equals(0));
 
-          // The forwarded dispatch itself keeps running in the background
-          // regardless -- completing it late (after the original caller
-          // has already moved on) must not throw or otherwise misbehave.
-          target.release.complete();
-          await Future<void>.delayed(const Duration(milliseconds: 20));
+            // The forwarded dispatch itself keeps running in the
+            // background regardless -- completing it late (after the
+            // original caller has already moved on, and after teardown
+            // already cleared the table above) must not resurrect an
+            // AnswerTable/cancellation entry or attempt to send on the
+            // dead socket. `target.finished` proves this fixture's own
+            // dispatchWithContext() actually returned; the extra
+            // microtask turn afterward lets IncomingCallCoordinator's own
+            // continuation over that now-resolved Future run too, since
+            // that -- not this method returning -- is where a "late
+            // completion resurrects connection state" bug would actually
+            // manifest.
+            target.release.complete();
+            await target.finished.future.timeout(const Duration(seconds: 2));
+            await Future.microtask(() {});
+            expect(connection.debugAnswerCount, equals(0));
+            expect(connection.debugCancellationCount, equals(0));
+          }, (error, stackTrace) => unhandledErrors.add(error));
+
+          expect(
+            unhandledErrors,
+            isEmpty,
+            reason:
+                'expected no unhandled top-level errors from the late '
+                'forwarded-dispatch completion, got: $unhandledErrors',
+          );
         },
       );
     });
