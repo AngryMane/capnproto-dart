@@ -335,7 +335,8 @@ class _TailForwardCapability extends Capability {
 
 // Method ids for _StressBootstrap: distinguishes "prove this connection
 // was genuinely accepted" (responds immediately) from "leave a call
-// pending" (blocks forever, tracked via waitForStarted).
+// pending until the connection tears down" (tracked via waitForStarted/
+// waitForFinished).
 const int _stressEchoMethodId = 0;
 const int _stressGatedMethodId = 1;
 
@@ -344,23 +345,70 @@ const int _stressGatedMethodId = 1;
 // instance within each cycle: a quick, always-resolving round trip (to
 // prove a freshly connected client was genuinely accepted, not silently
 // destroyed moments after an OS-level TCP accept -- see the TCP stress
-// test's own comment on that asymmetry) and a separate call that blocks
-// forever and counts arrivals (to leave a genuinely in-flight call behind
-// before abruptly destroying that cycle's socket). Neither
-// _CountingGatedBootstrap (every dispatch blocks, unconditionally) nor
+// test's own comment on that asymmetry) and a separate call that stays
+// genuinely pending -- but, unlike _GatedCapability/_CountingGatedBootstrap,
+// settles on its own once the dispatch observes cancellation, rather than
+// only ever being released by the test -- to leave a genuinely in-flight
+// call behind before abruptly destroying that cycle's socket, without
+// leaking that call's own server-side Future (and the
+// IncomingCallCoordinator continuation registered on it) forever. A stress
+// loop that left N such Futures permanently pending across N cycles would
+// itself be exactly the kind of accumulating retained state issue #86
+// asks this suite to rule out -- AnswerTable.tearDown only *requests*
+// cooperative cancellation on connection teardown, it doesn't force the
+// application-level dispatch to actually complete, so this fixture has to
+// cooperate for that to happen. Neither _CountingGatedBootstrap (every
+// dispatch blocks unconditionally, released only by the test) nor
 // _GatedCapability (single-shot `started`) can do both at once.
 class _StressBootstrap extends Capability {
-  final Completer<void> _neverReleased = Completer<void>();
   int disposeCount = 0;
   int startedCount = 0;
+  int finishedCount = 0;
   final StreamController<int> _startedCountChanges =
       StreamController<int>.broadcast();
+  final StreamController<int> _finishedCountChanges =
+      StreamController<int>.broadcast();
 
-  Future<void> waitForStarted(int n) {
-    if (startedCount >= n) return Future<void>.value();
-    return _startedCountChanges.stream
-        .firstWhere((count) => count >= n)
-        .then((_) {});
+  Future<void> waitForStarted(int n) =>
+      _waitForCount(_startedCountChanges, () => startedCount, n);
+
+  /// Completes once [finishedCount] has reached at least [n] -- i.e. once
+  /// that many gated dispatches have actually observed cancellation and
+  /// returned, not just been torn down at the connection/table level.
+  Future<void> waitForFinished(int n) =>
+      _waitForCount(_finishedCountChanges, () => finishedCount, n);
+
+  static Future<void> _waitForCount(
+    StreamController<int> changes,
+    int Function() current,
+    int n,
+  ) {
+    if (current() >= n) return Future<void>.value();
+    return changes.stream.firstWhere((count) => count >= n).then((_) {});
+  }
+
+  @override
+  Future<DispatchResult> dispatchWithContext(
+    int interfaceId,
+    int methodId,
+    RpcPayload params, {
+    List<Capability> paramsCapabilities = const [],
+    DispatchCancellationContext? context,
+  }) async {
+    if (methodId == _stressGatedMethodId) {
+      startedCount++;
+      _startedCountChanges.add(startedCount);
+      // Waits for the *caller* (via AnswerTable.tearDown, once this
+      // dispatch's connection abruptly disconnects) to request
+      // cancellation, then actually stops -- rather than blocking on a
+      // completer only the test can complete, which the stress loop
+      // never does per cycle and so would leak indefinitely.
+      await (context ?? DispatchCancellationContext.neverCanceled).canceled;
+      finishedCount++;
+      _finishedCountChanges.add(finishedCount);
+      throw const RpcException('dispatch canceled');
+    }
+    return DispatchResult(payload: RpcPayload.fromBytes(_emptyParams));
   }
 
   @override
@@ -369,14 +417,12 @@ class _StressBootstrap extends Capability {
     int methodId,
     RpcPayload params, {
     List<Capability> paramsCapabilities = const [],
-  }) async {
-    if (methodId == _stressGatedMethodId) {
-      startedCount++;
-      _startedCountChanges.add(startedCount);
-      await _neverReleased.future;
-    }
-    return DispatchResult(payload: RpcPayload.fromBytes(_emptyParams));
-  }
+  }) => dispatchWithContext(
+    interfaceId,
+    methodId,
+    params,
+    paramsCapabilities: paramsCapabilities,
+  );
 
   @override
   Future<void> dispose() async {
@@ -1071,6 +1117,18 @@ void main() {
             );
             await probe.connection.done.catchError((_) {});
             expect(probe.connection.debugPendingQuestionCount, equals(0));
+
+            // Connection/registry-level state clearing is not the whole
+            // story: AnswerTable.tearDown only *requests* cooperative
+            // cancellation, it doesn't force the still-running
+            // application dispatch to actually complete. Without this,
+            // the loop would silently leave this cycle's server-side
+            // dispatch Future -- and the IncomingCallCoordinator
+            // continuation registered on it -- permanently pending,
+            // accumulating one per cycle for the life of the test.
+            await bootstrap
+                .waitForFinished(cycle + 1)
+                .timeout(const Duration(seconds: 2));
           }
 
           final replacement = await _connectAndProveAcceptedTcp(server.port);
