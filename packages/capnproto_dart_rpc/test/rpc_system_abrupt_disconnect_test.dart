@@ -929,6 +929,175 @@ void main() {
           bootstrap.release.complete();
         },
       );
+
+      test(
+        'an abrupt TCP-level disconnect underneath an active WebSocket '
+        'connection with a live imported capability releases it exactly '
+        'once and rejects a late release attempt cleanly',
+        () async {
+          final bootstrap = _ReturningCapability(child: _GatedCapability());
+          final server = await RpcSystem.serve(
+            Uri.parse('ws://127.0.0.1:0'),
+            bootstrap,
+          );
+          addTearDown(server.close);
+
+          final (:connection, :socket, :ws, :httpClient) =
+              await _connectAbruptWebSocketClient(server.port);
+          addTearDown(() => ws.close());
+          addTearDown(() => httpClient.close(force: true));
+
+          final result = await connection
+              .bootstrap(_RawCapabilityFactory())
+              .dispatch(0, 0, RpcPayload.fromBytes(_emptyParams));
+          // Deliberately never disposed before teardown -- that's the
+          // live, non-zero import refcount this test is about. 2, not 1:
+          // the bootstrap capability's own import (id 0) alongside the
+          // one this test explicitly cares about (see the TCP variant of
+          // this test for the same accounting).
+          final imported = requireCapabilityFromResult(result, 0);
+          expect(connection.debugImportCount, equals(2));
+
+          socket.destroy();
+          await connection.done.catchError((_) {});
+
+          expect(connection.debugImportCount, equals(0));
+
+          // A dispose attempt arriving after teardown must resolve cleanly
+          // -- never throw, never hang, never attempt to send on the dead
+          // socket or otherwise resurrect the connection's import table.
+          await imported.dispose();
+        },
+      );
+
+      test(
+        'an abrupt TCP-level disconnect underneath an active WebSocket '
+        'connection with a live exported capability releases it exactly '
+        'once',
+        () async {
+          final bootstrap = _ParamRetainingCapability();
+          final server = await RpcSystem.serve(
+            Uri.parse('ws://127.0.0.1:0'),
+            bootstrap,
+          );
+          addTearDown(server.close);
+
+          final (:connection, :socket, :ws, :httpClient) =
+              await _connectAbruptWebSocketClient(server.port);
+          addTearDown(() => ws.close());
+          addTearDown(() => httpClient.close(force: true));
+          final localCap = _GatedCapability();
+
+          // Fully awaited so the bootstrap has genuinely retained
+          // localCap (rather than it having already been released via
+          // Return.releaseParamCaps) by the time the socket is destroyed.
+          await connection
+              .bootstrap(_RawCapabilityFactory())
+              .dispatch(
+                0,
+                0,
+                RpcPayload.fromBytes(_emptyParams),
+                paramsCapabilities: [localCap],
+              );
+          expect(connection.debugExportCount, equals(1));
+
+          socket.destroy();
+          await connection.done.catchError((_) {});
+
+          expect(connection.debugExportCount, equals(0));
+        },
+      );
+
+      test(
+        'server.close() concurrently tears down every active WebSocket '
+        'client, including calls still genuinely in flight through a '
+        'shared bootstrap, and the bootstrap is disposed exactly once',
+        () async {
+          final bootstrap = _SlowCountingBootstrap();
+          final server = await RpcSystem.serve(
+            Uri.parse('ws://127.0.0.1:0'),
+            bootstrap,
+          );
+
+          // All three share the one bootstrap's single started/release
+          // gate -- concurrently awaiting the same (not yet completed)
+          // `release` future is fine, and proves the shared server-lifetime
+          // bootstrap lease is only actually disposed once close() has
+          // torn every one of them down, not once per connection.
+          final clients = await Future.wait(
+            List.generate(
+              3,
+              (_) => RpcSystem.connect(Uri.parse('ws://127.0.0.1:${server.port}')),
+            ),
+          );
+          final callFutures =
+              clients
+                  .map(
+                    (c) => c
+                        .bootstrap(_RawCapabilityFactory())
+                        .dispatch(0, 0, RpcPayload.fromBytes(_emptyParams)),
+                  )
+                  .toList();
+          for (final f in callFutures) {
+            f.ignore();
+          }
+          await bootstrap.started.future.timeout(const Duration(seconds: 2));
+
+          await server.close().timeout(const Duration(seconds: 5));
+          expect(bootstrap.disposeCount, equals(1));
+
+          bootstrap.release.complete();
+          for (final f in callFutures) {
+            await expectLater(f, throwsA(isA<RpcException>()));
+          }
+        },
+      );
+
+      test(
+        'repeated abrupt WebSocket connect/disconnect cycles free the '
+        "server's registry slot every time, with no accumulating retained "
+        'state (smoke variant -- see the TCP stress group for the full-size '
+        'version of this check)',
+        () async {
+          final bootstrap = _GatedCapability();
+          final server = await RpcSystem.serve(
+            Uri.parse('ws://127.0.0.1:0'),
+            bootstrap,
+            maxConnections: 1,
+          );
+          addTearDown(server.close);
+
+          for (var cycle = 0; cycle < 8; cycle++) {
+            // WebSocket's capacity check runs before the upgrade response
+            // is sent, so -- unlike the TCP stress loop -- a bare
+            // reconnect succeeding is already definitive proof the
+            // previous cycle's abruptly-disconnected connection was
+            // dropped from the registry; retried since that removal isn't
+            // synchronous with anything this loop can otherwise observe.
+            final probe = await _retryUntilSuccess(
+              () => _connectAbruptWebSocketClient(server.port),
+            );
+
+            // Live-state action: issue a call and leave it pending
+            // (bootstrap's gate is never released in this test) before
+            // abruptly destroying the socket underneath it.
+            final callFuture = probe.connection
+                .bootstrap(_RawCapabilityFactory())
+                .dispatch(0, 0, RpcPayload.fromBytes(_emptyParams));
+            callFuture.ignore();
+
+            probe.socket.destroy();
+            probe.httpClient.close(force: true);
+          }
+
+          final replacement = await _retryUntilSuccess(
+            () => RpcSystem.connect(Uri.parse('ws://127.0.0.1:${server.port}')),
+          );
+          await replacement.close();
+
+          await server.close().timeout(const Duration(seconds: 5));
+        },
+      );
     });
   });
 }
