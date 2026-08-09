@@ -208,6 +208,47 @@ class _GatedCapability extends Capability {
   Future<void> dispose() async {}
 }
 
+// A capability whose dispatch() blocks until release() is called, like
+// _GatedCapability, but tracks how many separate dispatches have reached
+// it -- via waitForStarted(n), which completes once that count has
+// reached (not just once, ever) n. _GatedCapability's own `started`
+// completes on the *first* dispatch only, which proves "at least one
+// call arrived" but not "n calls are all genuinely in flight
+// simultaneously" or, across a loop reusing the same bootstrap instance,
+// "cycle n's specific call has arrived" -- both of which this exists for.
+class _CountingGatedBootstrap extends Capability {
+  final Completer<void> release = Completer<void>();
+  int disposeCount = 0;
+  int startedCount = 0;
+  final StreamController<int> _startedCountChanges =
+      StreamController<int>.broadcast();
+
+  Future<void> waitForStarted(int n) {
+    if (startedCount >= n) return Future<void>.value();
+    return _startedCountChanges.stream
+        .firstWhere((count) => count >= n)
+        .then((_) {});
+  }
+
+  @override
+  Future<DispatchResult> dispatch(
+    int interfaceId,
+    int methodId,
+    RpcPayload params, {
+    List<Capability> paramsCapabilities = const [],
+  }) async {
+    startedCount++;
+    _startedCountChanges.add(startedCount);
+    await release.future;
+    return DispatchResult(payload: RpcPayload.fromBytes(_emptyParams));
+  }
+
+  @override
+  Future<void> dispose() async {
+    disposeCount++;
+  }
+}
+
 // A capability that, once released (immediately unless [gated]), returns
 // [child] as caps[0] -- used both for import-refcount scenarios (ungated:
 // the call resolves immediately) and for wire-level promise-pipelining
@@ -1013,15 +1054,15 @@ void main() {
         'client, including calls still genuinely in flight through a '
         'shared bootstrap, and the bootstrap is disposed exactly once',
         () async {
-          final bootstrap = _SlowCountingBootstrap();
+          final bootstrap = _CountingGatedBootstrap();
           final server = await RpcSystem.serve(
             Uri.parse('ws://127.0.0.1:0'),
             bootstrap,
           );
 
-          // All three share the one bootstrap's single started/release
-          // gate -- concurrently awaiting the same (not yet completed)
-          // `release` future is fine, and proves the shared server-lifetime
+          // All three share the one bootstrap's single release gate --
+          // concurrently awaiting the same (not yet completed) `release`
+          // future is fine, and proves the shared server-lifetime
           // bootstrap lease is only actually disposed once close() has
           // torn every one of them down, not once per connection.
           final clients = await Future.wait(
@@ -1041,7 +1082,12 @@ void main() {
           for (final f in callFutures) {
             f.ignore();
           }
-          await bootstrap.started.future.timeout(const Duration(seconds: 2));
+          // All three, not just the first -- _CountingGatedBootstrap's
+          // waitForStarted(3) (unlike _SlowCountingBootstrap's own
+          // single-complete `started`) proves every connection genuinely
+          // has a call in flight before close() runs below, not just that
+          // one of them raced ahead of the other two.
+          await bootstrap.waitForStarted(3).timeout(const Duration(seconds: 2));
 
           await server.close().timeout(const Duration(seconds: 5));
           expect(bootstrap.disposeCount, equals(1));
@@ -1059,7 +1105,7 @@ void main() {
         'state (smoke variant -- see the TCP stress group for the full-size '
         'version of this check)',
         () async {
-          final bootstrap = _GatedCapability();
+          final bootstrap = _CountingGatedBootstrap();
           final server = await RpcSystem.serve(
             Uri.parse('ws://127.0.0.1:0'),
             bootstrap,
@@ -1086,7 +1132,35 @@ void main() {
                 .dispatch(0, 0, RpcPayload.fromBytes(_emptyParams));
             callFuture.ignore();
 
+            // Proves this cycle's call genuinely reached the server's
+            // bootstrap -- not just that the socket connected -- before
+            // tearing it down; waitForStarted(cycle + 1) tracks the
+            // cumulative count across the whole loop, since this one
+            // bootstrap instance is reused every cycle.
+            await bootstrap
+                .waitForStarted(cycle + 1)
+                .timeout(const Duration(seconds: 2));
+
             probe.socket.destroy();
+
+            // Full teardown proof per cycle, not just "the next connect
+            // succeeds": the call itself must fail with a disconnected
+            // error, and the connection's own question table must end up
+            // empty -- otherwise this loop could accumulate retained
+            // state without ever being caught, defeating its own purpose.
+            await expectLater(
+              callFuture,
+              throwsA(
+                isA<RpcException>().having(
+                  (error) => error.kind,
+                  'kind',
+                  ErrorKind.disconnected,
+                ),
+              ),
+            );
+            await probe.connection.done.catchError((_) {});
+            expect(probe.connection.debugPendingQuestionCount, equals(0));
+
             probe.httpClient.close(force: true);
           }
 
